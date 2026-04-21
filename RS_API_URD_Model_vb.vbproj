@@ -6,11 +6,11 @@
     <Platform Condition=" '$(Platform)' == '' ">AnyCPU</Platform>
     <ProjectGuid>{001CD592-7B1F-4A08-A488-20F07D470245}</ProjectGuid>
     <OutputType>Exe</OutputType>
-    <StartupObject>RS_API_vb.BatchCalculation</StartupObject>
+    <StartupObject>RS_API_vb.Weibull_Batch_Process</StartupObject>
     <RootNamespace>RS_API_vb</RootNamespace>
-    <AssemblyName>RS_API_vb</AssemblyName>
+    <AssemblyName>NWu_RS_API</AssemblyName>
     <FileAlignment>512</FileAlignment>
-    <MyType>Console</MyType>
+    <MyType>WindowsForms</MyType>
     <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
     <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
     <Deterministic>true</Deterministic>
@@ -22,7 +22,7 @@
     <DefineDebug>true</DefineDebug>
     <DefineTrace>true</DefineTrace>
     <OutputPath>bin\Debug\</OutputPath>
-    <DocumentationFile>RS_API_vb.xml</DocumentationFile>
+    <DocumentationFile>NWu_RS_API.xml</DocumentationFile>
     <NoWarn>42016,41999,42017,42018,42019,42032,42036,42020,42021,42022</NoWarn>
   </PropertyGroup>
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Release|AnyCPU' ">
@@ -32,7 +32,7 @@
     <DefineTrace>true</DefineTrace>
     <Optimize>true</Optimize>
     <OutputPath>bin\Release\</OutputPath>
-    <DocumentationFile>RS_API_vb.xml</DocumentationFile>
+    <DocumentationFile>NWu_RS_API.xml</DocumentationFile>
     <NoWarn>42016,41999,42017,42018,42019,42032,42036,42020,42021,42022</NoWarn>
   </PropertyGroup>
   <PropertyGroup>
@@ -59,6 +59,8 @@
     <Reference Include="System" />
     <Reference Include="System.Data" />
     <Reference Include="System.Deployment" />
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.Windows.Forms" />
     <Reference Include="System.Xml" />
     <Reference Include="System.Core" />
     <Reference Include="System.Xml.Linq" />
@@ -77,16 +79,14 @@
     <Import Include="System.Threading.Tasks" />
   </ItemGroup>
   <ItemGroup>
-    <Compile Include="D:\BaiduSyncdisk\01-ReliaSoft\01-Training Module\11_API\NWu_Practice\V03\Load_Excel_data.vb">
-      <Link>Load_Excel_data.vb</Link>
-    </Compile>
-    <Compile Include="D:\BaiduSyncdisk\01-ReliaSoft\01-Training Module\11_API\NWu_Practice\V03\BatchCalculation.vb">
-      <Link>BatchCalculation.vb</Link>
-    </Compile>
+    <Compile Include="Create_RBD.vb" />
+    <Compile Include="Load_Excel_data.vb" />
+    <Compile Include="BatchCalculation.vb" />
     <Compile Include="My Project\AssemblyInfo.vb" />
     <Compile Include="My Project\Application.Designer.vb">
       <AutoGen>True</AutoGen>
       <DependentUpon>Application.myapp</DependentUpon>
+      <DesignTime>True</DesignTime>
     </Compile>
     <Compile Include="My Project\Resources.Designer.vb">
       <AutoGen>True</AutoGen>
@@ -98,6 +98,13 @@
       <DependentUpon>Settings.settings</DependentUpon>
       <DesignTimeSharedInput>True</DesignTimeSharedInput>
     </Compile>
+    <Compile Include="Transfer_Raw_Data_to_RDW.vb" />
+    <Compile Include="Weibull++_Batch_Process.Designer.vb">
+      <DependentUpon>Weibull++_Batch_Process.vb</DependentUpon>
+    </Compile>
+    <Compile Include="Weibull++_Batch_Process.vb">
+      <SubType>Form</SubType>
+    </Compile>
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="My Project\Resources.resx">
@@ -105,6 +112,9 @@
       <LastGenOutput>Resources.Designer.vb</LastGenOutput>
       <CustomToolNamespace>My.Resources</CustomToolNamespace>
       <SubType>Designer</SubType>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Weibull++_Batch_Process.resx">
+      <DependentUpon>Weibull++_Batch_Process.vb</DependentUpon>
     </EmbeddedResource>
   </ItemGroup>
   <ItemGroup>

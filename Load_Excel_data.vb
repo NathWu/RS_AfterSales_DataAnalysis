@@ -46,10 +46,11 @@ Module LoadExcelData
         Dim worksheet_Sales As Excel.Worksheet = Nothing
 
         Try
-            ' Open Excel file
-            Dim filePath As String = "D:\BaiduSyncdisk\01-ReliaSoft\07-After sales technical support\Anyway_China\Anyway_Orignial_Warranty.xlsx"
+            ' Open Excel file. Use SourceFilePath if provided by UI; otherwise fall back to default.
+            Dim defaultPath As String = "D:\BaiduSyncdisk\01-ReliaSoft\07-After sales technical support\Anyway_China\Anyway_Orignial_Warranty.xlsx"
+            Dim filePath As String = If(String.IsNullOrWhiteSpace(SourceFilePath), defaultPath, SourceFilePath)
             workbook = excelApp.Workbooks.Open(filePath)
-            ' 设置 SourceFilePath 属性，供后续使用
+            ' Ensure SourceFilePath is set for callers
             SourceFilePath = filePath
 
             worksheet_Warranty = CType(workbook.Sheets(1), Excel.Worksheet)
@@ -136,8 +137,10 @@ Module LoadExcelData
         }
 
         Try
-            ' Open the target Excel workbook (update the path as needed)
-            workbook = excelApp.Workbooks.Open("D:\BaiduSyncdisk\01-ReliaSoft\07-After sales technical support\Anyway_China\Anyway_Orignial_Warranty.xlsx")
+            ' Open the target Excel workbook (use configured SourceFilePath or fallback)
+            Dim defaultPath As String = "D:\BaiduSyncdisk\01-ReliaSoft\07-After sales technical support\Anyway_China\Anyway_Orignial_Warranty.xlsx"
+            Dim fileToOpen As String = If(String.IsNullOrWhiteSpace(SourceFilePath), defaultPath, SourceFilePath)
+            workbook = excelApp.Workbooks.Open(fileToOpen)
             ' Get the first worksheet in the workbook and name it worksheet_Warranty
             worksheet_Warranty = CType(workbook.Sheets(1), Excel.Worksheet)
             ' Get the second worksheet in the workbook and name it worksheet_Sales
@@ -251,7 +254,8 @@ Module LoadExcelData
         Dim excelApp As New Excel.Application
         Dim workbook As Excel.Workbook = Nothing
         Try
-            Dim filePath As String = "D:\BaiduSyncdisk\01-ReliaSoft\07-After sales technical support\Anyway_China\Anyway_Orignial_Warranty.xlsx"
+            Dim defaultPath As String = "D:\BaiduSyncdisk\01-ReliaSoft\07-After sales technical support\Anyway_China\Anyway_Orignial_Warranty.xlsx"
+            Dim filePath As String = If(String.IsNullOrWhiteSpace(SourceFilePath), defaultPath, SourceFilePath)
             workbook = excelApp.Workbooks.Open(filePath)
             SourceFilePath = filePath
             Dim worksheet_Warranty = CType(workbook.Sheets(1), Excel.Worksheet)

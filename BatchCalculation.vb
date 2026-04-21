@@ -123,8 +123,25 @@ Module BatchCalculation
 
         ' 保存并关闭
         Dim sourcePath As String = LoadExcelData.SourceFilePath
+        If String.IsNullOrWhiteSpace(sourcePath) Then
+            MsgBox("Source file path is not set. Please select the source Excel file before running.")
+            xlBook.Close(False)
+            xlApp.Quit()
+            Return
+        End If
         Dim sourceDir As String = System.IO.Path.GetDirectoryName(sourcePath)
-        xlBook.SaveAs(Filename:=IO.Path.Combine(sourceDir, "WeibullResults.xlsx"))
+        Dim origName As String = System.IO.Path.GetFileNameWithoutExtension(sourcePath)
+        ' sanitize origName to valid filename
+        Dim invalidChars = System.IO.Path.GetInvalidFileNameChars()
+        For Each ch In invalidChars
+            origName = origName.Replace(ch, "_"c)
+        Next
+        Dim outName As String = $"WeibullResults_{origName}.xlsx"
+        Dim outPath As String = IO.Path.Combine(sourceDir, outName)
+
+        ' Inform user which source and output are used (helps verify appended name)
+        MsgBox($"Using source: {sourcePath}{vbCrLf}Output will be: {outPath}")
+        xlBook.SaveAs(Filename:=outPath)
         xlBook.Close()
         xlApp.Quit()
 
@@ -133,7 +150,7 @@ Module BatchCalculation
         System.Runtime.InteropServices.Marshal.ReleaseComObject(xlBook)
         System.Runtime.InteropServices.Marshal.ReleaseComObject(xlApp)
 
-        MsgBox("分析结果已导出到：" & System.IO.Path.Combine(sourceDir, "WeibullResults.xlsx"))
+        MsgBox("分析结果已导出到：" & outPath)
     End Sub
 
 End Module
