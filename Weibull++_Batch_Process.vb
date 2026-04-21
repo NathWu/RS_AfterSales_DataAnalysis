@@ -51,7 +51,7 @@ Public Class Weibull_Batch_Process
 
     Private Sub btnBrowseRepo_Click(sender As Object, e As EventArgs)
         Using ofd As New OpenFileDialog
-            ofd.Filter = "Repository files|*.rsr25;*.mdb;*.accdb|All files|*.*"
+            ofd.Filter = "Repository files|*.rsr26;*.rsr25;*.mdb;*.accdb|All files|*.*"
             If ofd.ShowDialog() = DialogResult.OK Then
                 txtRepoPath.Text = ofd.FileName
             End If

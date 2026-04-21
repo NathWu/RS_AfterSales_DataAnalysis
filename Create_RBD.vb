@@ -6,7 +6,7 @@ Imports System.Runtime.InteropServices
 Module Create_RBD
     Sub Main()
         ' Keep original console-oriented entry for compatibility. Adjust paths as needed.
-        Dim repoPath As String = "D:\BaiduSyncdisk\01-ReliaSoft\07-After sales technical support\Anyway_China\Warranty_Data_Amway_China.rsr25"
+        Dim repoPath As String = "D:\BaiduSyncdisk\01-ReliaSoft\07-After sales technical support\Anyway_China\Warranty_Data_Amway_China.rsr26"
         Dim resultFile As String = "D:\BaiduSyncdisk\01-ReliaSoft\07-After sales technical support\Anyway_China\WeibullResults.xlsx"
         RunCreateRBD(repoPath, resultFile, False)
     End Sub

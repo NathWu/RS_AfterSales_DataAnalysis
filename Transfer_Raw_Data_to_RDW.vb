@@ -10,7 +10,7 @@ Public Module RepositoryCreation ' Define module named RepositoryCreation to con
 
     Sub Main() ' Program entry point for the console application
         Dim sourceExcel As String = "D:\BaiduSyncdisk\01-ReliaSoft\12-Pre sale customer\laoban\lanban-Warranty-Fitted.xlsx" ' Full path to source Excel file containing warranty and sales data
-        Dim repoPath As String = "D:\BaiduSyncdisk\01-ReliaSoft\12-Pre sale customer\laoban\Laoban-Warranty.rsr25" ' Full path to the ReliaSoft repository file
+        Dim repoPath As String = "D:\BaiduSyncdisk\01-ReliaSoft\12-Pre sale customer\laoban\Laoban-Warranty.rsr26" ' Full path to the ReliaSoft repository file
         DoTransfer(repoPath, sourceExcel, False)
 
 
@@ -69,7 +69,7 @@ Public Module RepositoryCreation ' Define module named RepositoryCreation to con
                 End If ' End check for repo file existence
 
                 MyRepository = New Repository() ' Create a new Repository instance from ReliaSoftAPI
-                MyRepository.ConnectToRepository(repoPath) ' Connect to the local .rsr25 repository file
+                MyRepository.ConnectToRepository(repoPath) ' Connect to the local .rsr26 repository file
                 Log("Connected to repository: " & repoPath) ' Log successful connection
             Catch ex As Exception ' Handle exceptions during connection (missing DLLs, locked file, permissions, etc.)
                 Log("Failed to connect to repository: " & ex.Message) ' Log brief error message

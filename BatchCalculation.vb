@@ -4,9 +4,9 @@
 ' It includes error handling and resource management for Excel interop. 
 ' Make sure to adjust the file path and column indices according to your actual Excel file structure.   
 ' Ensure that the ReliaSoft API is properly referenced in your project.
-' Version : 3.0
-' Compare to 1.0, add a loop through function to automatically output the result of all filter combinations to excel.
-' Date    : 2025-09-23
+' Version : 4.0
+' Compare to 3.0, updated for ReliaSoft 2026 (ReliaSoftAPI26.dll, RSBS26.dll)
+' Date    : 2026-06-06
 ' Author  : Nathan Wu
 
 
