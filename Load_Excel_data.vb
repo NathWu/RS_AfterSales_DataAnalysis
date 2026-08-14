@@ -12,10 +12,78 @@
 
 
 Imports Microsoft.Office.Interop
+Imports System.Globalization
 
 
 Module LoadExcelData
+    Public Enum BatchAnalysisMode
+        Monthly = 0
+        Overall = 1
+    End Enum
+
     Public Property SourceFilePath As String
+    ' The UI selects the output scope. The data filter carries the same value
+    ' so each calculation remains explicit and does not depend on global state.
+    Public Property SelectedBatchAnalysisMode As BatchAnalysisMode = BatchAnalysisMode.Monthly
+    ' Minimal number of failures required to run Weibull analysis (configurable from UI)
+    Public Property MinFailures As Integer = 5
+    ' Threshold for marking low-confidence results (independent from MinFailures)
+    Public Property MarkThreshold As Integer = 10
+    ' V11: failure counts from 1 to this value - 1 use RRX before falling back to MLE.
+    Public Property SmallSampleRRXThreshold As Integer = 6
+
+    Private Structure WarrantyOccurrence
+        Public RowIndex As Integer
+        Public RepairDate As DateTime
+    End Structure
+
+    Private ReadOnly recurrenceCacheLock As New Object()
+    Private recurrenceCacheSource As Object = Nothing
+    Private recurrenceCache As Dictionary(Of Integer, DateTime) = Nothing
+
+    Private ReadOnly SupportedDateFormats As String() = {
+        "yyyy/M/d", "yyyy/MM/dd", "yyyy-M-d", "yyyy-MM-dd",
+        "yyyy.M.d", "yyyy.MM.dd", "yyyyMMdd",
+        "M/d/yyyy", "MM/dd/yyyy", "M-d-yyyy", "MM-dd-yyyy",
+        "d/M/yyyy", "dd/MM/yyyy", "d-M-yyyy", "dd-MM-yyyy"
+    }
+
+    Public Function TryGetExcelDate(dateObj As Object, ByRef parsedDate As DateTime) As Boolean
+        parsedDate = DateTime.MinValue
+        If dateObj Is Nothing Then Return False
+
+        If TypeOf dateObj Is DateTime Then
+            parsedDate = CType(dateObj, DateTime)
+            Return True
+        End If
+
+        If IsNumeric(dateObj) Then
+            Try
+                Dim oaDate As Double = Convert.ToDouble(dateObj, CultureInfo.InvariantCulture)
+                If oaDate > 20000 AndAlso oaDate < 73050 Then
+                    parsedDate = DateTime.FromOADate(oaDate)
+                    Return True
+                End If
+            Catch
+                Return False
+            End Try
+        End If
+
+        Dim textDate As String = dateObj.ToString().Trim()
+        If String.IsNullOrWhiteSpace(textDate) Then Return False
+
+        If DateTime.TryParseExact(textDate, SupportedDateFormats, CultureInfo.InvariantCulture, DateTimeStyles.None, parsedDate) Then
+            Return True
+        End If
+        If DateTime.TryParse(textDate, CultureInfo.CurrentCulture, DateTimeStyles.None, parsedDate) Then
+            Return True
+        End If
+        If DateTime.TryParse(textDate, CultureInfo.GetCultureInfo("en-US"), DateTimeStyles.None, parsedDate) Then
+            Return True
+        End If
+
+        Return False
+    End Function
 
     ' Define a structure to hold two lists: one for TTF (failures) and one for suspensions
     Public Structure WeibullData
@@ -27,6 +95,14 @@ Module LoadExcelData
         Public MonthList As List(Of DateTime)
         Public PartCodeList As List(Of String)
         Public RepairCodeList As List(Of String)
+        Public CodeCombinationList As List(Of Tuple(Of String, String))
+        Public InvalidLifetimeRowCount As Integer
+        Public AddedUnobservedSuspensionCount As Integer
+        Public FutureSalesSuspensionCount As Integer
+        Public OutOfSalesScopeWarrantyRowCount As Integer
+        Public RecurrentIntervalCount As Integer
+        Public RecurrentFailureCount As Integer
+        Public InvalidRecurrentIntervalCount As Integer
 
     End Structure
 
@@ -37,8 +113,10 @@ Module LoadExcelData
         .SuspensionList = New List(Of Double),
         .MonthList = New List(Of DateTime),
         .PartCodeList = New List(Of String),
-        .RepairCodeList = New List(Of String)
+        .RepairCodeList = New List(Of String),
+        .CodeCombinationList = New List(Of Tuple(Of String, String))
         }
+        Dim combinationKeys As New HashSet(Of String)(StringComparer.Ordinal)
 
         Dim excelApp As New Excel.Application
         Dim workbook As Excel.Workbook = Nothing
@@ -73,6 +151,13 @@ Module LoadExcelData
                 If Not String.IsNullOrEmpty(partCode) AndAlso Not result.PartCodeList.Contains(partCode) Then
                     result.PartCodeList.Add(partCode)
                 End If
+
+                If Not String.IsNullOrEmpty(repairCode) AndAlso Not String.IsNullOrEmpty(partCode) Then
+                    Dim comboKey As String = repairCode & ChrW(30) & partCode
+                    If combinationKeys.Add(comboKey) Then
+                        result.CodeCombinationList.Add(Tuple.Create(repairCode, partCode))
+                    End If
+                End If
             Next
 
             ' Process Sales sheet for Month List
@@ -82,8 +167,8 @@ Module LoadExcelData
 
             For j As Integer = 2 To rowCount_Sales
                 Dim salesDateObj = dataArr_Sales(j, 1)
-                If salesDateObj IsNot Nothing AndAlso IsNumeric(salesDateObj) Then
-                    Dim salesDt As Date = DateTime.FromOADate(Convert.ToDouble(salesDateObj))
+                Dim salesDt As DateTime
+                If TryGetExcelDate(salesDateObj, salesDt) Then
                     Dim monthDt As New DateTime(salesDt.Year, salesDt.Month, 15)
                     If Not result.MonthList.Contains(monthDt) Then
                         result.MonthList.Add(monthDt)
@@ -94,6 +179,11 @@ Module LoadExcelData
             ' Sort all lists
             result.PartCodeList.Sort()
             result.RepairCodeList.Sort()
+            result.CodeCombinationList.Sort(Function(a, b)
+                                               Dim repairCompare = String.Compare(a.Item1, b.Item1, StringComparison.Ordinal)
+                                               If repairCompare <> 0 Then Return repairCompare
+                                               Return String.Compare(a.Item2, b.Item2, StringComparison.Ordinal)
+                                           End Function)
             result.MonthList.Sort()
 
         Catch ex As Exception
@@ -117,7 +207,102 @@ Module LoadExcelData
         Public PartCode As String
         Public Year As Integer
         Public Month As Integer
+        Public AnalysisMode As BatchAnalysisMode
+        Public AnalysisEndDate As DateTime
     End Structure
+
+    Private Function TryGetDateInFilterScope(dateObj As Object,
+                                             filter As WeibullFilter,
+                                             ByRef scopeDate As DateTime) As Boolean
+        scopeDate = DateTime.MinValue
+        If Not TryGetExcelDate(dateObj, scopeDate) Then Return False
+
+        If filter.AnalysisMode = BatchAnalysisMode.Overall Then
+            Return True
+        End If
+
+        Return scopeDate.Year = filter.Year AndAlso scopeDate.Month = filter.Month
+    End Function
+
+    Public Function TryGetLatestRepairDate(warrantyData As Object, ByRef latestRepairDate As DateTime) As Boolean
+        latestRepairDate = DateTime.MinValue
+        Try
+            Dim dataArrWarranty(,) As Object = warrantyData
+            Dim rowCountWarranty As Integer = dataArrWarranty.GetLength(0)
+            For i As Integer = 2 To rowCountWarranty
+                Dim repairDate As DateTime
+                If TryGetExcelDate(dataArrWarranty(i, 3), repairDate) AndAlso repairDate > latestRepairDate Then
+                    latestRepairDate = repairDate
+                End If
+            Next
+        Catch
+            latestRepairDate = DateTime.MinValue
+        End Try
+        Return latestRepairDate <> DateTime.MinValue
+    End Function
+
+    Private Function TryGetLifetimeInDays(repairDateObj As Object,
+                                          shipDate As DateTime,
+                                          ByRef lifetimeDays As Double) As Boolean
+        lifetimeDays = 0
+        Dim repairDate As DateTime
+        If Not TryGetExcelDate(repairDateObj, repairDate) Then Return False
+
+        lifetimeDays = (repairDate.Date - shipDate.Date).TotalDays
+        Return lifetimeDays > 0
+    End Function
+
+    Private Function GetMonthKey(value As DateTime) As String
+        Return value.ToString("yyyy-MM", CultureInfo.InvariantCulture)
+    End Function
+
+    Private Function GetPreviousSameModeRepairDates(warrantyData As Object) As Dictionary(Of Integer, DateTime)
+        SyncLock recurrenceCacheLock
+            If Object.ReferenceEquals(recurrenceCacheSource, warrantyData) AndAlso recurrenceCache IsNot Nothing Then
+                Return recurrenceCache
+            End If
+
+            Dim occurrencesByKey As New Dictionary(Of String, List(Of WarrantyOccurrence))(StringComparer.Ordinal)
+            Dim previousDateByRow As New Dictionary(Of Integer, DateTime)()
+            Dim dataArrWarranty(,) As Object = warrantyData
+            Dim rowCountWarranty As Integer = dataArrWarranty.GetLength(0)
+
+            For i As Integer = 2 To rowCountWarranty
+                Dim serialNumber As String = If(dataArrWarranty(i, 1) IsNot Nothing, dataArrWarranty(i, 1).ToString().Trim(), "")
+                If String.IsNullOrWhiteSpace(serialNumber) Then Continue For
+
+                Dim repairCode As String = If(dataArrWarranty(i, 5) IsNot Nothing, dataArrWarranty(i, 5).ToString().Trim(), "")
+                Dim partCode As String = If(dataArrWarranty(i, 6) IsNot Nothing, dataArrWarranty(i, 6).ToString().Trim(), "")
+                If String.IsNullOrWhiteSpace(repairCode) OrElse String.IsNullOrWhiteSpace(partCode) Then Continue For
+
+                Dim repairDate As DateTime
+                If Not TryGetExcelDate(dataArrWarranty(i, 3), repairDate) Then Continue For
+
+                Dim occurrenceKey As String = serialNumber.ToUpperInvariant() & ChrW(30) & repairCode & ChrW(30) & partCode
+                Dim occurrences As List(Of WarrantyOccurrence) = Nothing
+                If Not occurrencesByKey.TryGetValue(occurrenceKey, occurrences) Then
+                    occurrences = New List(Of WarrantyOccurrence)()
+                    occurrencesByKey.Add(occurrenceKey, occurrences)
+                End If
+                occurrences.Add(New WarrantyOccurrence With {.RowIndex = i, .RepairDate = repairDate.Date})
+            Next
+
+            For Each occurrenceGroup In occurrencesByKey.Values
+                occurrenceGroup.Sort(Function(leftOccurrence, rightOccurrence)
+                                         Dim dateCompare As Integer = DateTime.Compare(leftOccurrence.RepairDate, rightOccurrence.RepairDate)
+                                         If dateCompare <> 0 Then Return dateCompare
+                                         Return leftOccurrence.RowIndex.CompareTo(rightOccurrence.RowIndex)
+                                     End Function)
+                For occurrenceIndex As Integer = 1 To occurrenceGroup.Count - 1
+                    previousDateByRow(occurrenceGroup(occurrenceIndex).RowIndex) = occurrenceGroup(occurrenceIndex - 1).RepairDate
+                Next
+            Next
+
+            recurrenceCacheSource = warrantyData
+            recurrenceCache = previousDateByRow
+            Return recurrenceCache
+        End SyncLock
+    End Function
 
     ' Function to load and filter data from Excel, returning a WeibullData structure
     ' Accept filter as a parameter
@@ -156,78 +341,10 @@ Module LoadExcelData
             ' Read the used range into a 2D array (rows, columns) for Sales data
             Dim dataArr_Sales(,) As Object = usedRange_Sales.Value2
 
-            ' Get the number of rows in the Warranty array (first dimension)
-            Dim rowCount_Warranty As Integer = dataArr_Warranty.GetLength(0)
-            ' Get the number of rows in the Sales array (first dimension)
-            Dim rowCount_Sales As Integer = dataArr_Sales.GetLength(0)
-            ' Assume columns: 1=..., 2=..., 3=Date, 4=TTF, 5=Repair Code, 6=..., 7=Change Part Code
-            ' Adjust indices if your Excel columns are different (Excel Interop is 1-based)
-
-            ' Loop through each row in the Warranty worksheet, starting from the second row (skip header)
-            For i As Integer = 2 To rowCount_Warranty
-                Dim ttfObj = dataArr_Warranty(i, 4)
-                Dim repairCode = If(dataArr_Warranty(i, 5) IsNot Nothing, dataArr_Warranty(i, 5).ToString().Trim(), "")
-                Dim partCode = If(dataArr_Warranty(i, 6) IsNot Nothing, dataArr_Warranty(i, 6).ToString().Trim(), "")
-                Dim dateObj = dataArr_Warranty(i, 7)
-                Dim isTargetMonth As Boolean = False
-                If dateObj IsNot Nothing AndAlso IsNumeric(dateObj) Then
-                    Dim dt As Date = DateTime.FromOADate(Convert.ToDouble(dateObj))
-                    isTargetMonth = (dt.Year = filter.Year AndAlso dt.Month = filter.Month)
-                End If
-
-                ' Check if the TTF value is numeric (not empty or text)
-                If IsNumeric(ttfObj) Then
-                    Dim ttf As Double = Convert.ToDouble(ttfObj)
-                    ' Add the new filter: date in column 7 must be within target month and year
-                    If repairCode = filter.RepairCode AndAlso partCode = filter.PartCode AndAlso isTargetMonth Then
-                        result.TTFList.Add(ttf)
-                    ElseIf isTargetMonth Then
-                        result.SuspensionList.Add(ttf)
-                    End If
-                End If
-            Next
-
-            ' Calculate total sales in worksheet_Sales column 2 for the same month
-            Dim salesCount As Integer = 0
-            For j As Integer = 2 To rowCount_Sales
-                Dim salesDateObj = dataArr_Sales(j, 1) ' 1: date column
-                Dim isTargetMonth As Boolean = False
-                If salesDateObj IsNot Nothing AndAlso IsNumeric(salesDateObj) Then
-                    Dim salesDt As Date = DateTime.FromOADate(Convert.ToDouble(salesDateObj))
-                    isTargetMonth = (salesDt.Year = filter.Year AndAlso salesDt.Month = filter.Month) 'get a true or false return for later usage.
-                    Console.WriteLine($"Row {j}: Date={salesDt.ToString("yyyy-MM-dd")}, IsTarget={isTargetMonth}")
-                End If
-
-
-
-                If isTargetMonth Then
-                    Dim salesNumObj = dataArr_Sales(j, 2)
-                    If IsNumeric(salesNumObj) Then
-                        salesCount += Convert.ToInt32(salesNumObj) 'convert to integer and accumulate the quantity in case there are multiple month data refer to an identical month.
-                        Console.WriteLine($"  Adding sales (Total now: {salesCount})")
-                    End If
-                End If
-            Next
-
-            ' Calculate the second type of suspension, result are defined to be a weibull data object with two lists
-            Dim totalCount As Integer = result.TTFList.Count + result.SuspensionList.Count
-            Dim totalMax As Double = Double.NaN
-            If result.TTFList.Count > 0 AndAlso result.SuspensionList.Count > 0 Then
-                totalMax = Math.Max(result.TTFList.Max(), result.SuspensionList.Max())
-            ElseIf result.TTFList.Count > 0 Then
-                totalMax = result.TTFList.Max()
-            ElseIf result.SuspensionList.Count > 0 Then
-                totalMax = result.SuspensionList.Max()
-            Else
-                totalMax = 0
+            If filter.AnalysisEndDate = DateTime.MinValue AndAlso Not TryGetLatestRepairDate(dataArr_Warranty, filter.AnalysisEndDate) Then
+                Throw New InvalidOperationException("No valid Repair Created Date was found in Warranty column 3.")
             End If
-
-            Dim secondSuspCount As Integer = salesCount - totalCount
-            If secondSuspCount > 0 Then
-                For k As Integer = 1 To secondSuspCount
-                    result.SuspensionList.Add(totalMax + 1)
-                Next
-            End If
+            result = BuildWeibullData(filter, dataArr_Warranty, dataArr_Sales)
 
             ' Catch any exceptions that occur during Excel operations
         Catch ex As Exception
@@ -277,71 +394,189 @@ Module LoadExcelData
             .SuspensionList = New List(Of Double)
         }
         Try
-            Dim dataArr_Warranty(,) As Object = warrantyData
-            Dim dataArr_Sales(,) As Object = salesData
-            Dim rowCount_Warranty As Integer = dataArr_Warranty.GetLength(0)
-            Dim rowCount_Sales As Integer = dataArr_Sales.GetLength(0)
-
-            For i As Integer = 2 To rowCount_Warranty
-                Dim ttfObj = dataArr_Warranty(i, 4)
-                Dim repairCode = If(dataArr_Warranty(i, 5) IsNot Nothing, dataArr_Warranty(i, 5).ToString().Trim(), "")
-                Dim partCode = If(dataArr_Warranty(i, 6) IsNot Nothing, dataArr_Warranty(i, 6).ToString().Trim(), "")
-                Dim dateObj = dataArr_Warranty(i, 7)
-                Dim isTargetMonth As Boolean = False
-                If dateObj IsNot Nothing AndAlso IsNumeric(dateObj) Then
-                    Dim dt As Date = DateTime.FromOADate(Convert.ToDouble(dateObj))
-                    isTargetMonth = (dt.Year = filter.Year AndAlso dt.Month = filter.Month)
-                End If
-
-                If IsNumeric(ttfObj) Then
-                    Dim ttf As Double = Convert.ToDouble(ttfObj)
-                    If repairCode = filter.RepairCode AndAlso partCode = filter.PartCode AndAlso isTargetMonth Then
-                        result.TTFList.Add(ttf)
-                    ElseIf isTargetMonth Then
-                        result.SuspensionList.Add(ttf)
-                    End If
-                End If
-            Next
-
-            Dim salesCount As Integer = 0
-            For j As Integer = 2 To rowCount_Sales
-                Dim salesDateObj = dataArr_Sales(j, 1)
-                Dim isTargetMonth As Boolean = False
-                If salesDateObj IsNot Nothing AndAlso IsNumeric(salesDateObj) Then
-                    Dim salesDt As Date = DateTime.FromOADate(Convert.ToDouble(salesDateObj))
-                    isTargetMonth = (salesDt.Year = filter.Year AndAlso salesDt.Month = filter.Month)
-                End If
-                If isTargetMonth Then
-                    Dim salesNumObj = dataArr_Sales(j, 2)
-                    If IsNumeric(salesNumObj) Then
-                        salesCount += Convert.ToInt32(salesNumObj)
-                    End If
-                End If
-            Next
-
-            Dim totalCount As Integer = result.TTFList.Count + result.SuspensionList.Count
-            Dim totalMax As Double = Double.NaN
-            If result.TTFList.Count > 0 AndAlso result.SuspensionList.Count > 0 Then
-                totalMax = Math.Max(result.TTFList.Max(), result.SuspensionList.Max())
-            ElseIf result.TTFList.Count > 0 Then
-                totalMax = result.TTFList.Max()
-            ElseIf result.SuspensionList.Count > 0 Then
-                totalMax = result.SuspensionList.Max()
-            Else
-                totalMax = 0
+            If filter.AnalysisEndDate = DateTime.MinValue AndAlso Not TryGetLatestRepairDate(warrantyData, filter.AnalysisEndDate) Then
+                Throw New InvalidOperationException("No valid Repair Created Date was found in Warranty column 3.")
             End If
-
-            Dim secondSuspCount As Integer = salesCount - totalCount
-            If secondSuspCount > 0 Then
-                For k As Integer = 1 To secondSuspCount
-                    result.SuspensionList.Add(totalMax + 1)
-                Next
-            End If
+            result = BuildWeibullData(filter, warrantyData, salesData)
         Catch ex As Exception
-            ' 可选：日志记录
+            AppLog.ErrorFull("GetWeibullDataFromBuffer failed", ex)
         End Try
         Return result
     End Function
+
+    ' V16.01: retain only source combinations that have at least one valid
+    ' failure after applying the same date, Sales-month and recurrence rules.
+    Public Function GetValidFailureCombinationsFromBuffer(
+        candidateCombinations As IEnumerable(Of Tuple(Of String, String)),
+        warrantyData As Object,
+        salesData As Object) As List(Of Tuple(Of String, String))
+
+        Dim retainedCombinations As New List(Of Tuple(Of String, String))()
+        If candidateCombinations Is Nothing OrElse warrantyData Is Nothing OrElse salesData Is Nothing Then
+            Return retainedCombinations
+        End If
+
+        Dim candidateList As New List(Of Tuple(Of String, String))(candidateCombinations)
+        Dim candidateKeys As New HashSet(Of String)(StringComparer.Ordinal)
+        For Each combination In candidateList
+            If combination Is Nothing Then Continue For
+            candidateKeys.Add(combination.Item1 & ChrW(30) & combination.Item2)
+        Next
+
+        Dim overallFilter As New WeibullFilter With {
+            .AnalysisMode = BatchAnalysisMode.Overall
+        }
+        Dim salesByMonth As New Dictionary(Of String, Integer)(StringComparer.Ordinal)
+        Dim salesDateByMonth As New Dictionary(Of String, DateTime)(StringComparer.Ordinal)
+        LoadSalesCohorts(overallFilter, salesData, salesByMonth, salesDateByMonth)
+
+        Dim validKeys As New HashSet(Of String)(StringComparer.Ordinal)
+        Dim previousSameModeRepairDateByRow As Dictionary(Of Integer, DateTime) = GetPreviousSameModeRepairDates(warrantyData)
+        Dim dataArrWarranty(,) As Object = warrantyData
+        Dim rowCountWarranty As Integer = dataArrWarranty.GetLength(0)
+
+        For i As Integer = 2 To rowCountWarranty
+            Dim shipDate As DateTime
+            If Not TryGetDateInFilterScope(dataArrWarranty(i, 7), overallFilter, shipDate) Then Continue For
+            If Not salesByMonth.ContainsKey(GetMonthKey(shipDate)) Then Continue For
+
+            Dim lifetimeDays As Double
+            Dim previousSameModeRepairDate As DateTime
+            If previousSameModeRepairDateByRow.TryGetValue(i, previousSameModeRepairDate) Then
+                Dim currentRepairDate As DateTime
+                If Not TryGetExcelDate(dataArrWarranty(i, 3), currentRepairDate) Then Continue For
+                lifetimeDays = (currentRepairDate.Date - previousSameModeRepairDate.Date).TotalDays
+                If lifetimeDays <= 0 Then Continue For
+            ElseIf Not TryGetLifetimeInDays(dataArrWarranty(i, 3), shipDate, lifetimeDays) Then
+                Continue For
+            End If
+
+            Dim repairCode As String = If(dataArrWarranty(i, 5) IsNot Nothing, dataArrWarranty(i, 5).ToString().Trim(), "")
+            Dim partCode As String = If(dataArrWarranty(i, 6) IsNot Nothing, dataArrWarranty(i, 6).ToString().Trim(), "")
+            Dim combinationKey As String = repairCode & ChrW(30) & partCode
+            If candidateKeys.Contains(combinationKey) Then validKeys.Add(combinationKey)
+        Next
+
+        ' Preserve the stable, sorted source order used by the result workbook.
+        For Each combination In candidateList
+            If combination Is Nothing Then Continue For
+            Dim combinationKey As String = combination.Item1 & ChrW(30) & combination.Item2
+            If validKeys.Contains(combinationKey) Then retainedCombinations.Add(combination)
+        Next
+
+        Return retainedCombinations
+    End Function
+
+    Private Function BuildWeibullData(filter As WeibullFilter, warrantyData As Object, salesData As Object) As WeibullData
+        Dim result As New WeibullData With {
+            .TTFList = New List(Of Double),
+            .SuspensionList = New List(Of Double)
+        }
+        Dim observedWarrantyCountByMonth As New Dictionary(Of String, Integer)(StringComparer.Ordinal)
+        Dim salesByMonth As New Dictionary(Of String, Integer)(StringComparer.Ordinal)
+        Dim salesDateByMonth As New Dictionary(Of String, DateTime)(StringComparer.Ordinal)
+        LoadSalesCohorts(filter, salesData, salesByMonth, salesDateByMonth)
+        Dim previousSameModeRepairDateByRow As Dictionary(Of Integer, DateTime) = GetPreviousSameModeRepairDates(warrantyData)
+        Dim dataArrWarranty(,) As Object = warrantyData
+        Dim rowCountWarranty As Integer = dataArrWarranty.GetLength(0)
+
+        For i As Integer = 2 To rowCountWarranty
+            Dim shipDate As DateTime
+            If Not TryGetDateInFilterScope(dataArrWarranty(i, 7), filter, shipDate) Then Continue For
+
+            Dim monthKey As String = GetMonthKey(shipDate)
+            If Not salesByMonth.ContainsKey(monthKey) Then
+                result.OutOfSalesScopeWarrantyRowCount += 1
+                Continue For
+            End If
+
+            Dim lifetimeDays As Double
+            Dim previousSameModeRepairDate As DateTime
+            Dim isRecurrentInterval As Boolean = previousSameModeRepairDateByRow.TryGetValue(i, previousSameModeRepairDate)
+            If isRecurrentInterval Then
+                Dim currentRepairDate As DateTime
+                If Not TryGetExcelDate(dataArrWarranty(i, 3), currentRepairDate) Then
+                    result.InvalidLifetimeRowCount += 1
+                    Continue For
+                End If
+                lifetimeDays = (currentRepairDate.Date - previousSameModeRepairDate.Date).TotalDays
+                If lifetimeDays <= 0 Then
+                    result.InvalidLifetimeRowCount += 1
+                    result.InvalidRecurrentIntervalCount += 1
+                    Continue For
+                End If
+                result.RecurrentIntervalCount += 1
+            ElseIf Not TryGetLifetimeInDays(dataArrWarranty(i, 3), shipDate, lifetimeDays) Then
+                result.InvalidLifetimeRowCount += 1
+                Continue For
+            End If
+
+            Dim observedCount As Integer = 0
+            observedWarrantyCountByMonth.TryGetValue(monthKey, observedCount)
+            observedWarrantyCountByMonth(monthKey) = observedCount + 1
+
+            Dim repairCode As String = If(dataArrWarranty(i, 5) IsNot Nothing, dataArrWarranty(i, 5).ToString().Trim(), "")
+            Dim partCode As String = If(dataArrWarranty(i, 6) IsNot Nothing, dataArrWarranty(i, 6).ToString().Trim(), "")
+            If repairCode = filter.RepairCode AndAlso partCode = filter.PartCode Then
+                result.TTFList.Add(lifetimeDays)
+                If isRecurrentInterval Then result.RecurrentFailureCount += 1
+            Else
+                result.SuspensionList.Add(lifetimeDays)
+            End If
+        Next
+
+        AddUnobservedSalesSuspensions(filter, salesByMonth, salesDateByMonth, observedWarrantyCountByMonth, result)
+        Return result
+    End Function
+
+    Private Sub LoadSalesCohorts(filter As WeibullFilter,
+                                 salesData As Object,
+                                 ByRef salesByMonth As Dictionary(Of String, Integer),
+                                 ByRef salesDateByMonth As Dictionary(Of String, DateTime))
+        Dim dataArrSales(,) As Object = salesData
+        Dim rowCountSales As Integer = dataArrSales.GetLength(0)
+
+        For j As Integer = 2 To rowCountSales
+            Dim salesDate As DateTime
+            If Not TryGetDateInFilterScope(dataArrSales(j, 1), filter, salesDate) Then Continue For
+
+            Dim salesQuantityObj As Object = dataArrSales(j, 2)
+            If Not IsNumeric(salesQuantityObj) Then Continue For
+
+            Dim monthKey As String = GetMonthKey(salesDate)
+            Dim salesQuantity As Integer = Convert.ToInt32(salesQuantityObj)
+            Dim existingQuantity As Integer = 0
+            salesByMonth.TryGetValue(monthKey, existingQuantity)
+            salesByMonth(monthKey) = existingQuantity + salesQuantity
+            If Not salesDateByMonth.ContainsKey(monthKey) Then salesDateByMonth.Add(monthKey, salesDate)
+        Next
+    End Sub
+
+    Private Sub AddUnobservedSalesSuspensions(filter As WeibullFilter,
+                                              salesByMonth As Dictionary(Of String, Integer),
+                                              salesDateByMonth As Dictionary(Of String, DateTime),
+                                              observedWarrantyCountByMonth As Dictionary(Of String, Integer),
+                                              ByRef result As WeibullData)
+        If filter.AnalysisEndDate = DateTime.MinValue Then Return
+
+        For Each salesMonth In salesByMonth
+            Dim observedCount As Integer = 0
+            observedWarrantyCountByMonth.TryGetValue(salesMonth.Key, observedCount)
+            Dim additionalSuspensionCount As Integer = salesMonth.Value - observedCount
+            If additionalSuspensionCount <= 0 Then Continue For
+
+            Dim censorDays As Double = (filter.AnalysisEndDate.Date - salesDateByMonth(salesMonth.Key).Date).TotalDays
+            If censorDays <= 0 Then
+                result.FutureSalesSuspensionCount += additionalSuspensionCount
+                Continue For
+            End If
+
+            For k As Integer = 1 To additionalSuspensionCount
+                result.SuspensionList.Add(censorDays)
+            Next
+            result.AddedUnobservedSuspensionCount += additionalSuspensionCount
+        Next
+    End Sub
 
     ' Independent function to print the contents of a worksheet's data array
     'Public Sub PrintWorksheetData(sheetName As String, dataArr As Object)

@@ -6,17 +6,62 @@ Imports Microsoft.Office.Interop.Excel ' Import Excel interop to interact with E
 Imports ReliaSoftAPI ' Import ReliaSoft API types for repository and RawDataSet manipulation
 
 Public Module RepositoryCreation ' Define module named RepositoryCreation to contain program entry point and helpers
-    Private logWriter As StreamWriter = Nothing ' Module-level StreamWriter used to write log lines to a file
+    Private logWriter As StreamWriter = Nothing ' Module-level StreamWriter used to write the per-run audit log
+
+    Private Structure TransferScope
+        Public AnalysisMode As LoadExcelData.BatchAnalysisMode
+        Public Year As Integer
+        Public Month As Integer
+        Public Label As String
+        Public DataSetSuffix As String
+    End Structure
+
+    Private Function BuildTransferScopes(monthList As List(Of DateTime),
+                                         analysisMode As LoadExcelData.BatchAnalysisMode) As List(Of TransferScope)
+        Dim scopes As New List(Of TransferScope)()
+        If analysisMode = LoadExcelData.BatchAnalysisMode.Overall Then
+            scopes.Add(New TransferScope With {
+                .AnalysisMode = LoadExcelData.BatchAnalysisMode.Overall,
+                .Year = 0,
+                .Month = 0,
+                .Label = "Overall",
+                .DataSetSuffix = "Overall"
+            })
+            Return scopes
+        End If
+
+        For Each monthDt As DateTime In monthList
+            scopes.Add(New TransferScope With {
+                .AnalysisMode = LoadExcelData.BatchAnalysisMode.Monthly,
+                .Year = monthDt.Year,
+                .Month = monthDt.Month,
+                .Label = $"{monthDt.Year}-{monthDt.Month:00}",
+                .DataSetSuffix = $"{monthDt.Year}{monthDt.Month:00}"
+            })
+        Next
+        Return scopes
+    End Function
+
+    Private Function BuildDataSetName(repairCode As String,
+                                      partCode As String,
+                                      scope As TransferScope) As String
+        Return $"{repairCode}_{partCode}_{scope.DataSetSuffix}"
+    End Function
 
     Sub Main() ' Program entry point for the console application
         Dim sourceExcel As String = "D:\BaiduSyncdisk\01-ReliaSoft\12-Pre sale customer\laoban\lanban-Warranty-Fitted.xlsx" ' Full path to source Excel file containing warranty and sales data
         Dim repoPath As String = "D:\BaiduSyncdisk\01-ReliaSoft\12-Pre sale customer\laoban\Laoban-Warranty.rsr26" ' Full path to the ReliaSoft repository file
-        DoTransfer(repoPath, sourceExcel, False)
+        ' Make sure the shared log is initialised (silent no-op if already up)
+        AppLog.Init()
+        DoTransfer(repoPath, sourceExcel, False, LoadExcelData.BatchAnalysisMode.Monthly)
 
 
     End Sub
 
-    Private Sub DoTransfer(ByVal repoPath As String, ByVal sourceExcel As String, ByVal overwriteAll As Boolean)
+    Private Sub DoTransfer(ByVal repoPath As String,
+                           ByVal sourceExcel As String,
+                           ByVal overwriteAll As Boolean,
+                           ByVal analysisMode As LoadExcelData.BatchAnalysisMode)
         Dim excelFileName As String = Path.GetFileName(sourceExcel) ' Extract the Excel file name from the path
         Dim logFileName As String = $"Meta Data for RS Repository-'{excelFileName}'.txt" ' Compose the log file name using the Excel file name
         Dim logFolder As String = Path.GetDirectoryName(sourceExcel) ' Get the folder of the source Excel file
@@ -42,13 +87,21 @@ Public Module RepositoryCreation ' Define module named RepositoryCreation to con
             Dim skippedByTTF As Integer = 0 ' Counter for datasets skipped due to insufficient TTF count
             Dim skippedByNoData As Integer = 0 ' Counter for datasets skipped due to no data
 
-            Dim calcParams = LoadExcelData.GetCalculationParameters() ' Retrieve lists of RepairCode, PartCode, and Month from the Excel file
-            Log($"Found {calcParams.RepairCodeList.Count} repair codes, {calcParams.PartCodeList.Count} part codes, {calcParams.MonthList.Count} months.") ' Log counts of available filters
+            LoadExcelData.SourceFilePath = sourceExcel
+            Dim calcParams = LoadExcelData.GetCalculationParameters() ' Retrieve actual code combinations and months from the Excel file
+            Dim transferScopes As List(Of TransferScope) = BuildTransferScopes(calcParams.MonthList, analysisMode)
+            Log($"RDW transfer mode={analysisMode}; actual combinations={calcParams.CodeCombinationList.Count}; analysis scopes={transferScopes.Count}; source months={calcParams.MonthList.Count}.")
+
+            If calcParams.CodeCombinationList.Count = 0 Then
+                Throw New InvalidOperationException("No valid RepairCode/PartCode combinations were found in the source Warranty sheet.")
+            End If
+            If transferScopes.Count = 0 Then
+                Throw New InvalidOperationException("No valid Sales months were found for Monthly RDW transfer.")
+            End If
 
             Dim warrantyData As Object = Nothing ' Placeholder variable to hold in-memory warranty worksheet data
             Dim salesData As Object = Nothing ' Placeholder variable to hold in-memory sales worksheet data
             Try ' Try to load all worksheet data into memory to avoid repeated Excel IO
-                LoadExcelData.SourceFilePath = sourceExcel ' Provide source file path to LoadExcelData module
                 LoadExcelData.LoadAllData(warrantyData, salesData) ' Load warranty and sales sheet data into memory
                 Log("Loaded warranty and sales data into memory.") ' Log successful in-memory load
             Catch ex As Exception ' Catch exceptions raised while loading Excel data
@@ -57,6 +110,20 @@ Public Module RepositoryCreation ' Define module named RepositoryCreation to con
                 Console.ReadKey() ' Wait for user input before exiting to allow reading the console/log messages
                 Return ' Exit Main because data is required to continue
             End Try ' End Try block for loading Excel data
+
+            Dim analysisEndDate As DateTime
+            If Not LoadExcelData.TryGetLatestRepairDate(warrantyData, analysisEndDate) Then
+                Throw New InvalidOperationException("No valid Repair Created Date was found in Warranty column 3.")
+            End If
+            Log($"RDW life unit=days; observation end={analysisEndDate:yyyy-MM-dd}; mode={analysisMode}.")
+
+            Dim validCodeCombinations As List(Of Tuple(Of String, String)) =
+                LoadExcelData.GetValidFailureCombinationsFromBuffer(calcParams.CodeCombinationList, warrantyData, salesData)
+            Dim excludedCombinationCount As Integer = calcParams.CodeCombinationList.Count - validCodeCombinations.Count
+            Log($"V16.01 valid-failure combination precheck: source combinations={calcParams.CodeCombinationList.Count}; retained with TTF>0={validCodeCombinations.Count}; excluded with no valid failures={excludedCombinationCount}.")
+            If validCodeCombinations.Count = 0 Then
+                Throw New InvalidOperationException("No RepairCode/PartCode combination has a valid failure after date, positive-TTF and Sales-month validation.")
+            End If
 
             Dim MyRepository As Repository = Nothing ' Declare variable that will hold the connected Repository instance
             Try ' Try to validate repository path and connect to repository
@@ -81,20 +148,19 @@ Public Module RepositoryCreation ' Define module named RepositoryCreation to con
             End Try ' End Try block for repository connection
 
             Dim plannedNames As New List(Of String)() ' List to collect the names of RawDataSets that will be created and attempted to save
-            For Each repairCode As String In calcParams.RepairCodeList ' Iterate all repair codes
-                For Each partCode As String In calcParams.PartCodeList ' Iterate all part codes
-                    For Each monthDt As DateTime In calcParams.MonthList ' Iterate all months
-                        Dim datasetName As String = $"{repairCode}_{partCode}_{monthDt.Year}{monthDt.Month:00}" ' Build the dataset name that will be used as ExtractedName
-                        plannedNames.Add(datasetName) ' Add planned dataset name to the list for duplicate checking
-                    Next ' End month loop
-                Next ' End partCode loop
-            Next ' End repairCode loop
+            For Each combination As Tuple(Of String, String) In validCodeCombinations
+                For Each scope As TransferScope In transferScopes
+                    plannedNames.Add(BuildDataSetName(combination.Item1, combination.Item2, scope))
+                Next
+            Next
+            Log($"Planned RDW names={plannedNames.Count}. Overall creates one name per actual failure-mode combination; Monthly creates one per combination and Sales month.")
 
             Dim duplicates As New List(Of String)() ' Prepare list for duplicates detected via direct existence checks
             For Each name As String In plannedNames ' Iterate each planned dataset name
-                If RawDataSetExists(MyRepository, name) Then ' Check existence using robust reflection-based function
-                    duplicates.Add(name) ' Add to duplicates list if dataset exists in repository
-                End If ' End existence check
+                ' consider both unstarred and starred variants as duplicates
+                If RawDataSetExists(MyRepository, name) Or RawDataSetExists(MyRepository, "*" & name) Then
+                    duplicates.Add(name) ' Add the base name to duplicates list if either variant exists in repository
+                End If
             Next ' End planned name existence checks
 
             Dim localOverwrite As Boolean = overwriteAll ' parameter will be honored by RunTransferRawData
@@ -129,21 +195,24 @@ Public Module RepositoryCreation ' Define module named RepositoryCreation to con
                 Log("No duplicate dataset names detected in repository (or none existed).") ' Log no-duplicates result
             End If ' End duplicates processing
 
-            For Each repairCode As String In calcParams.RepairCodeList ' Outer loop over repair codes
-                For Each partCode As String In calcParams.PartCodeList ' Middle loop over part codes
-                    For Each monthDt As DateTime In calcParams.MonthList ' Inner loop over months
+            For Each combination As Tuple(Of String, String) In validCodeCombinations
+                Dim repairCode As String = combination.Item1
+                Dim partCode As String = combination.Item2
+                For Each scope As TransferScope In transferScopes
                         Dim filter As LoadExcelData.WeibullFilter ' Declare filter variable to pass to buffer lookup
                         filter.RepairCode = repairCode ' Set filter repair code
                         filter.PartCode = partCode ' Set filter part code
-                        filter.Year = monthDt.Year ' Set filter year
-                        filter.Month = monthDt.Month ' Set filter month
+                        filter.Year = scope.Year
+                        filter.Month = scope.Month
+                        filter.AnalysisMode = scope.AnalysisMode
+                        filter.AnalysisEndDate = analysisEndDate
 
                         Dim weibull As LoadExcelData.WeibullData = Nothing ' Variable to hold returned Weibull data for this filter
                         Try ' Try to retrieve Weibull data from buffered arrays
                             weibull = LoadExcelData.GetWeibullDataFromBuffer(filter, warrantyData, salesData) ' Get TTF and suspension lists for this filter
                         Catch ex As Exception ' Catch any errors from buffer retrieval
-                            Log($"Failed to get Weibull data: {repairCode},{partCode},{filter.Year}-{filter.Month:00} -> {ex.Message}") ' Log error details with filter context
-                            Continue For ' Continue to next month on failure
+                            Log($"Failed to get Weibull data: {repairCode},{partCode},{scope.Label} -> {ex.Message}")
+                            Continue For
                         End Try ' End retrieval Try
 
                         Dim ttfCount As Integer = If(weibull.TTFList, New List(Of Double)()).Count ' Count failure records safely
@@ -151,28 +220,49 @@ Public Module RepositoryCreation ' Define module named RepositoryCreation to con
                         Dim totalCount As Integer = ttfCount + suspCount ' Compute combined count for quick checks
 
                         If totalCount = 0 Then ' If no data present
-                            Log($"Skipping (no data): {repairCode},{partCode},{filter.Year}-{filter.Month:00}") ' Log skip reason
+                            Log($"Skipping (no data): {repairCode},{partCode},{scope.Label}")
                             skippedByNoData += 1 ' Increment no-data counter
                             Continue For ' Skip saving for this filter
                         End If ' End no-data check
 
-                        If ttfCount < 5 Then ' If not enough failures
-                            Log($"Skipping (TTF<{5}): {repairCode},{partCode},{filter.Year}-{filter.Month:00} -> TTF={ttfCount}, Susp={suspCount}") ' Log insufficient TTF count
+                        If ttfCount < LoadExcelData.MinFailures Then ' If not enough failures
+                            Log($"Skipping (TTF<{LoadExcelData.MinFailures}): {repairCode},{partCode},{scope.Label} -> TTF={ttfCount}, RecurrentFailures={weibull.RecurrentFailureCount}, Susp={suspCount}")
                             skippedByTTF += 1 ' Increment skipped-by-TTF counter
                             Continue For ' Skip dataset creation for this filter
                         End If ' End TTF threshold check
 
-                        Dim datasetName As String = $"{repairCode}_{partCode}_{filter.Year}{filter.Month:00}" ' Compose dataset name from filter
-                        If RawDataSetExists(MyRepository, datasetName) AndAlso localOverwrite Then ' If dataset exists and overwrite was confirmed
-                            Dim deleted As Boolean = DeleteRawDataSetByName(MyRepository, datasetName) ' Attempt to delete existing dataset by name
+                        Dim datasetName As String = BuildDataSetName(repairCode, partCode, scope)
+                        If weibull.RecurrentFailureCount > 0 Then
+                            Log($"Recurrent same-mode failures for {datasetName}: {weibull.RecurrentFailureCount}; intervals use current repair date minus previous same-mode repair date.")
+                        End If
+                        ' If failures < MinFailures, mark name with a leading '*' to indicate low-confidence
+                        Dim saveName As String = datasetName
+                        Dim failCountForMark As Integer = If(weibull.TTFList IsNot Nothing, weibull.TTFList.Count, 0)
+                        If failCountForMark > 0 AndAlso failCountForMark < LoadExcelData.MarkThreshold Then
+                            saveName = "*" & datasetName
+                        End If
+
+                        ' Check existence for both variants
+                        Dim existsUnstar As Boolean = RawDataSetExists(MyRepository, datasetName)
+                        Dim existsStar As Boolean = RawDataSetExists(MyRepository, saveName)
+
+                        If (existsUnstar Or existsStar) AndAlso localOverwrite Then
+                            Dim deleted As Boolean = False
+                            ' Prefer deleting the exact variant that exists
+                            If existsStar Then
+                                deleted = DeleteRawDataSetByName(MyRepository, saveName)
+                            End If
+                            If Not deleted AndAlso existsUnstar Then
+                                deleted = DeleteRawDataSetByName(MyRepository, datasetName)
+                            End If
                             If deleted Then Log($"Deleted existing dataset before saving: {datasetName}") Else Log($"Could not delete existing dataset (will attempt save): {datasetName}") ' Log deletion result
-                        ElseIf RawDataSetExists(MyRepository, datasetName) AndAlso Not localOverwrite Then ' If dataset exists but user did not permit overwrite
+                        ElseIf (existsUnstar Or existsStar) AndAlso Not localOverwrite Then ' If dataset exists but user did not permit overwrite
                             Log($"Skipping (duplicate & user declined overwrite): {datasetName}") ' Log skip due to user decision
                             Continue For ' Skip saving this duplicate
                         End If ' End per-dataset overwrite handling
 
                         Dim rawDataSet As New RawDataSet() ' Create RawDataSet object to collect rows
-                        rawDataSet.ExtractedName = datasetName ' Set dataset's name property
+                        rawDataSet.ExtractedName = saveName ' Set dataset's name property (starred if low failures)
                         rawDataSet.ExtractedType = RawDataSetType.Weibull ' Mark dataset type as Weibull
 
                         Dim addedRows As Integer = 0 ' Local counter to track number of units represented in dataset
@@ -221,12 +311,11 @@ Public Module RepositoryCreation ' Define module named RepositoryCreation to con
                             Log(ex.ToString()) ' Log full exception details
                             ' Continue processing other datasets even if this save failed
                         End Try ' End save Try
-                    Next ' End month loop
-                Next ' End part loop
-            Next ' End repair loop
+                Next
+            Next
 
             Log("") ' Add an empty line to the log for readability
-            Log($"Processing complete. Saved sets: {savedSets}, Skipped (TTF<{6}): {skippedByTTF}, Skipped (no data): {skippedByNoData}") ' Log summary counts
+            Log($"Processing complete. Saved sets: {savedSets}, Skipped (TTF<{LoadExcelData.MinFailures}): {skippedByTTF}, Skipped (no data): {skippedByNoData}") ' Log summary counts
             Log("Press any key to exit...") ' Prompt user before exit
             Console.ReadKey() ' Wait for user input before closing console window
         Finally ' Ensure cleanup of logWriter even if exceptions occur
@@ -244,7 +333,15 @@ Public Module RepositoryCreation ' Define module named RepositoryCreation to con
     Private Sub TryDeleteExistingRawDataSets(myRepository As Repository, duplicates As List(Of String))
         For Each name As String In duplicates
             Try
+                Dim deleted As Boolean = False
+                ' Attempt to delete both starred and unstarred variants
                 If DeleteRawDataSetByName(myRepository, name) Then
+                    deleted = True
+                ElseIf DeleteRawDataSetByName(myRepository, "*" & name) Then
+                    deleted = True
+                End If
+
+                If deleted Then
                     Log($"Deleted existing dataset: {name}")
                 Else
                     Log($"Could not delete existing dataset: {name}")
@@ -262,6 +359,8 @@ Public Module RepositoryCreation ' Define module named RepositoryCreation to con
     Private Sub Log(message As String) ' Unified logging helper that writes timestamped message to console and to log file when available
         Dim line As String = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {message}" ' Prefix message with timestamp for traceability
         Console.WriteLine(line) ' Write message immediately to console for interactive feedback
+        ' Mirror to the shared AppLog so failures are visible from the main log too
+        AppLog.Info(message)
         If logWriter IsNot Nothing Then ' If the log file is open, attempt to write the same line to it
             Try ' Guard file writes to prevent logging errors from crashing program
                 logWriter.WriteLine(line) ' Write the line to log file
@@ -349,9 +448,6 @@ Public Module RepositoryCreation ' Define module named RepositoryCreation to con
                     ElseIf params.Length = 1 Then ' If a single parameter but not string, try passing the string anyway (some APIs accept object)
                         mi.Invoke(dw, New Object() {name}) ' Attempt delete with string parameter
                         Return True ' Return true if invocation succeeded
-                    ElseIf params.Length = 0 Then ' If method takes no parameters, call it (rare and potentially dangerous)
-                        mi.Invoke(dw, Nothing) ' Invoke parameterless deletion
-                        Return True ' Return true, even though behavior is uncertain
                     End If ' End params handling
                 End If ' End method found check
             Next ' End candidate delete methods loop
@@ -383,20 +479,6 @@ Public Module RepositoryCreation ' Define module named RepositoryCreation to con
                                             End If ' End rmi not nothing
                                         Next ' End remove method candidates loop
 
-                                        ' If no removal via DataWarehouse, try calling item.Delete or item.Remove directly
-                                        Dim itemType As Type = item.GetType() ' Get item type
-                                        Dim itemDel As MethodInfo = itemType.GetMethod("Delete", BindingFlags.Public Or BindingFlags.Instance) ' Try to get Delete method
-                                        If itemDel IsNot Nothing Then ' If Delete exists on item
-                                            itemDel.Invoke(item, Nothing) ' Invoke Delete on the item
-                                            Return True ' Return true on success
-                                        End If ' End item Delete check
-
-                                        Dim itemRemove As MethodInfo = itemType.GetMethod("Remove", BindingFlags.Public Or BindingFlags.Instance) ' Try Remove method on item
-                                        If itemRemove IsNot Nothing Then ' If Remove exists on item
-                                            itemRemove.Invoke(item, Nothing) ' Invoke Remove on the item
-                                            Return True ' Return true on success
-                                        End If ' End item Remove check
-
                                         ' If collection supports IList, try to call Remove(item)
                                         Dim ilist = TryCast(col, IList) ' Try to cast collection to IList
                                         If ilist IsNot Nothing Then ' If cast succeeded
@@ -420,7 +502,10 @@ Public Module RepositoryCreation ' Define module named RepositoryCreation to con
     End Function ' End of DeleteRawDataSetByName
 
     ' Public API for calling from WinForms. Uses same repository and excel paths as provided.
-    Public Sub RunTransferRawData(ByVal repoPath As String, ByVal sourceExcel As String, ByVal overwriteAll As Boolean)
+    Friend Sub RunTransferRawData(ByVal repoPath As String,
+                                  ByVal sourceExcel As String,
+                                  ByVal overwriteAll As Boolean,
+                                  ByVal analysisMode As LoadExcelData.BatchAnalysisMode)
         ' Simple validation
         If String.IsNullOrWhiteSpace(repoPath) Then
             System.Windows.Forms.MessageBox.Show("Repository path is empty.")
@@ -449,7 +534,7 @@ Public Module RepositoryCreation ' Define module named RepositoryCreation to con
             LoadExcelData.SourceFilePath = sourceExcel
             System.Threading.Tasks.Task.Run(Sub()
                                                 Try
-                                                    DoTransfer(repoPath, sourceExcel, overwriteAll)
+                                                    DoTransfer(repoPath, sourceExcel, overwriteAll, analysisMode)
                                                 Catch ex As Exception
                                                     System.Windows.Forms.MessageBox.Show("Transfer failed: " & ex.Message)
                                                 End Try

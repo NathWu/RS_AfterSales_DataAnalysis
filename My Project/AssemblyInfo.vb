@@ -8,10 +8,10 @@ Imports System.Runtime.InteropServices
 
 '查看程序集特性的值
 
-<Assembly: AssemblyTitle("RS_API_vb")>
-<Assembly: AssemblyDescription("")>
-<Assembly: AssemblyCompany("")>
-<Assembly: AssemblyProduct("RS_API_vb")>
+<Assembly: AssemblyTitle("ReliaSoft Warranty Processor")>
+<Assembly: AssemblyDescription("ReliaSoft 2026 warranty processor V16.01 - valid-failure combination precheck")>
+<Assembly: AssemblyCompany("ReliaSoft")>
+<Assembly: AssemblyProduct("ReliaSoft Warranty Processor")>
 <Assembly: AssemblyCopyright("Copyright ©  2026")>
 <Assembly: AssemblyTrademark("")>
 
@@ -20,7 +20,7 @@ Imports System.Runtime.InteropServices
 '如果此项目向 COM 公开，则下列 GUID 用于 typelib 的 ID
 <Assembly: Guid("ff2ae683-c6df-4983-b5e7-f4b9158d0779")>
 
-' 程序集的版本信息由下列四个值组成: 
+' 程序集的版本信息由下列四个值组成:
 '
 '      主版本
 '      次版本
@@ -28,5 +28,5 @@ Imports System.Runtime.InteropServices
 '      修订号
 '
 
-<Assembly: AssemblyVersion("1.0.0.0")>
-<Assembly: AssemblyFileVersion("1.0.0.0")>
+<Assembly: AssemblyVersion("2.0.16.1")>
+<Assembly: AssemblyFileVersion("2.0.16.1")>
